@@ -40,7 +40,7 @@
           </div>
 
           <div class="rounded-xl bg-gray-900/60 border border-gray-800 p-3">
-            <p class="text-[11px] text-gray-400">Juros decorrido</p>
+            <p class="text-[11px] text-gray-400">Juros (SELIC)</p>
             <p id="jurosCalculado" class="mt-1 text-lg sm:text-xl font-bold">—</p>
           </div>
 
@@ -66,7 +66,6 @@
     // ======= CONFIGURAÇÃO (edite aqui) =======
     const VALOR_BASE = toNumberBRL('R$ 4.344,85'); // principal
     const MULTA_FIXA = toNumberBRL('R$ 86,90');    // multa
-    const TAXA_MENSAL_PCT = 1.00;                  // juros simples % a.m.
     const DATA_REFERENCIA = '2023-08-05';          // yyyy-mm-dd (data do devedor)
 
     // ======= UTILITÁRIOS =======
@@ -87,6 +86,15 @@
         return new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(n || 0);
       } catch { return 'R$ ' + (n || 0).toFixed(2); }
     }
+    function fmtPct(n) {
+      return (n || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + '%';
+    }
+    function fmtDateBR(d) {
+      const dd = String(d.getDate()).padStart(2, '0');
+      const mm = String(d.getMonth() + 1).padStart(2, '0');
+      const yyyy = d.getFullYear();
+      return `${dd}/${mm}/${yyyy}`;
+    }
     function dateFromYMD(ymd) {
       const [y,m,d] = String(ymd).split('-').map(Number);
       return new Date(y, (m||1)-1, d||1, 0, 0, 0, 0);
@@ -97,18 +105,44 @@
       const db = new Date(b.getFullYear(), b.getMonth(), b.getDate());
       return Math.max(0, Math.floor((db - da) / MS));
     }
+    async function obterFatorSelicAcumulado(dataInicial, dataFinal) {
+      const inicio = new Date(dataInicial.getFullYear(), dataInicial.getMonth(), 1);
+      const fim = new Date(dataFinal.getFullYear(), dataFinal.getMonth(), 1);
+      if (inicio > fim) return { fator: 1, acumuladoPct: 0, meses: 0 };
+
+      const dataInicialBR = encodeURIComponent(fmtDateBR(inicio));
+      const dataFinalBR = encodeURIComponent(fmtDateBR(fim));
+      const url = `https://api.bcb.gov.br/dados/serie/bcdata.sgs.4390/dados?formato=json&dataInicial=${dataInicialBR}&dataFinal=${dataFinalBR}`;
+
+      const resp = await fetch(url);
+      if (!resp.ok) throw new Error(`Falha ao consultar SELIC (HTTP ${resp.status})`);
+
+      const serie = await resp.json();
+      let fator = 1;
+      for (const item of serie) {
+        const variacaoPct = Number(String(item.valor).replace(',', '.')) || 0;
+        fator *= 1 + (variacaoPct / 100);
+      }
+      return { fator, acumuladoPct: (fator - 1) * 100, meses: serie.length };
+    }
 
     // ======= CÁLCULO =======
-    function calcular() {
+    async function calcular() {
       const base = VALOR_BASE;
       const multa = MULTA_FIXA;
-      const taxaMes = TAXA_MENSAL_PCT;
       const ref = dateFromYMD(DATA_REFERENCIA);
       const hoje = new Date();
+      let selic = { fator: 1, acumuladoPct: 0, meses: 0, erro: false };
 
       const dias = diffDaysUTC(ref, hoje);
-      const taxaDia = Math.pow(1 + (taxaMes/100), 1/30) - 1;
-      const juros = base * (Math.pow(1 + taxaDia, dias) - 1);
+      try {
+        selic = await obterFatorSelicAcumulado(ref, hoje);
+      } catch (e) {
+        selic = { fator: 1, acumuladoPct: 0, meses: 0, erro: true };
+        console.error(e);
+      }
+
+      const juros = base * (selic.fator - 1);
 
       const total = base + multa + juros;
 
@@ -119,8 +153,11 @@
       document.getElementById('valorBase').textContent = fmtBRL(base);
       document.getElementById('valorMulta').textContent = fmtBRL(multa);
 
+      const statusSelic = selic.erro
+        ? 'SELIC indisponível (usando fator 1,00)'
+        : `SELIC acumulada: ${fmtPct(selic.acumuladoPct)} (${selic.meses} meses)`;
       document.getElementById('infoDatas').textContent =
-        `Hoje: ${hoje.toLocaleDateString('pt-BR')} • Referência: ${ref.toLocaleDateString('pt-BR')} • Juros simples ${taxaMes.toFixed(2)}% a.m.`;
+        `Hoje: ${hoje.toLocaleDateString('pt-BR')} • Referência: ${ref.toLocaleDateString('pt-BR')} • ${statusSelic} • Observação: SELIC acumulada no mês (BCB/SGS 4390).`;
     }
 
     // Recalcula ao carregar e próximo “meia-noite” do usuário
